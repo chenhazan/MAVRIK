@@ -1,5 +1,9 @@
 const ALLOWED_URGENCY = new Set(['high', 'medium', 'low']);
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 export class GeminiTriageService {
   constructor({ apiKey, model, timeoutMs = 15000, fetchImpl = fetch }) {
     this.apiKey = apiKey;
