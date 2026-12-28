@@ -1,243 +1,194 @@
-const crypto = require('crypto');
-const express = require('express');
-const twilio = require('twilio');
+import crypto from 'node:crypto';
+import express from 'express';
+import { loadConfig } from './src/config.js';
+import { InMemoryTicketRepository } from './src/ticketRepository.js';
+import { GeminiTriageService } from './src/triageService.js';
+import { renderDashboardHtml } from './src/dashboardView.js';
+
+const config = loadConfig();
+const repository = new InMemoryTicketRepository();
+const triageService = new GeminiTriageService({
+  apiKey: config.geminiApiKey,
+  model: config.geminiModel,
+  timeoutMs: config.requestTimeoutMs,
+});
 
 const app = express();
 
-const PORT = Number(process.env.PORT) || 3000;
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
-const PUBLIC_WEBHOOK_URL = process.env.PUBLIC_WEBHOOK_URL;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
-const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS) || 12000;
-const MAX_MESSAGE_CHARS = 2000;
-const MAX_STORED_TICKETS = 500;
-const TICKET_ID_OFFSET = 1040;
+// Twilio sends application/x-www-form-urlencoded; keep raw body/fields intact for signature check
+app.use(express.urlencoded({ extended: false }));
+app.use(express.json());
 
-if (!GEMINI_API_KEY) {
-  throw new Error('Missing required environment variable: GEMINI_API_KEY');
+function maskPhone(value = '') {
+  const digits = String(value).replace(/\D/g, '');
+  if (digits.length <= 4) return '***';
+  return `***${digits.slice(-4)}`;
 }
 
-app.disable('x-powered-by');
-app.use(express.urlencoded({ extended: false, limit: '64kb' }));
-app.use(express.json({ limit: '64kb' }));
-
-const tickets = [];
-let ticketCounter = 0;
-
-const SYSTEM_INSTRUCTION = [
-  'You are the intake triage engine for Mosach HaMavrik in Be\'er Sheva (EV, Tesla, bodywork, paint, and insurance appraisals).',
-  'Analyze the incoming customer WhatsApp message and return strictly valid JSON matching the schema.',
-  'Draft suggested_reply in natural, concise Hebrew (up to 3 sentences), confirming ticket creation and inviting a damage photo when relevant.'
-].join(' ');
-
-const TRIAGE_RESPONSE_SCHEMA = {
-  type: 'OBJECT',
-  required: [
-    'issue_type',
-    'car_model',
-    'needs_appraiser',
-    'needs_loaner_car',
-    'urgency',
-    'summary',
-    'suggested_reply'
-  ],
-  properties: {
-    issue_type: {
-      type: 'STRING',
-      enum: ['collision_bodywork', 'paint', 'appraiser', 'status_inquiry', 'other']
-    },
-    car_model: { type: 'STRING' },
-    needs_appraiser: { type: 'BOOLEAN' },
-    needs_loaner_car: { type: 'BOOLEAN' },
-    urgency: {
-      type: 'STRING',
-      enum: ['high', 'medium', 'low']
-    },
-    summary: { type: 'STRING' },
-    suggested_reply: { type: 'STRING' }
-  }
-};
-
-function logEvent(level, event, meta = {}) {
+function logEvent(level, event, fields = {}) {
   const entry = {
     ts: new Date().toISOString(),
     level,
     event,
-    ...meta
+    ...fields,
   };
-  const output = JSON.stringify(entry);
+  const line = JSON.stringify(entry);
   if (level === 'error') {
-    console.error(output);
+    console.error(line);
   } else {
-    console.log(output);
+    console.log(line);
   }
 }
 
-function maskPhone(value) {
-  if (!value || typeof value !== 'string') {
-    return 'unknown';
+function computeTwilioSignature(authToken, url, params) {
+  const sortedKeys = Object.keys(params || {}).sort();
+  let payload = url;
+  for (const key of sortedKeys) {
+    payload += key + String(params[key] ?? '');
   }
-  const digits = value.replace(/\D/g, '');
-  if (digits.length <= 4) {
-    return '****';
-  }
-  return `***${digits.slice(-4)}`;
+  return crypto
+    .createHmac('sha1', authToken)
+    .update(Buffer.from(payload, 'utf-8'))
+    .digest('base64');
 }
 
-function verifyTwilioSignature(req) {
-  if (!TWILIO_AUTH_TOKEN) {
-    return process.env.NODE_ENV !== 'production';
+function verifyTwilioSignature(req, res, next) {
+  if (process.env.SKIP_TWILIO_SIGNATURE_CHECK === 'true') {
+    return next();
   }
 
-  const signature = req.header('X-Twilio-Signature');
-  if (!signature) {
-    return false;
-  }
-
-  const proto = req.header('X-Forwarded-Proto') || req.protocol;
-  const host = req.header('X-Forwarded-Host') || req.get('host');
-  const url = PUBLIC_WEBHOOK_URL || `${proto}://${host}${req.originalUrl}`;
-  const params = req.body && typeof req.body === 'object' ? req.body : {};
-
-  return twilio.validateRequest(TWILIO_AUTH_TOKEN, signature, url, params);
-}
-
-async function analyzeWithGemini(userMessage) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
-
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent`;
-
-  try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': GEMINI_API_KEY
-      },
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: SYSTEM_INSTRUCTION }]
-        },
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: userMessage }]
-          }
-        ],
-        generationConfig: {
-          temperature: 0.2,
-          responseMimeType: 'application/json',
-          responseSchema: TRIAGE_RESPONSE_SCHEMA
-        }
-      })
+  const signature = req.get('X-Twilio-Signature') || '';
+  if (!config.twilioAuthToken || !signature) {
+    logEvent('warn', 'twilio_signature_missing', {
+      requestId: req.requestId,
+      from: maskPhone(req.body?.From),
     });
-
-    if (!response.ok) {
-      const errorBody = await response.text().catch(() => '');
-      throw new Error(`Gemini HTTP ${response.status}: ${errorBody.slice(0, 300)}`);
-    }
-
-    const payload = await response.json();
-    const candidateText = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!candidateText) {
-      throw new Error('Empty Gemini response payload');
-    }
-
-    return JSON.parse(candidateText);
-  } finally {
-    clearTimeout(timer);
+    return res.status(403).send('Forbidden');
   }
+
+  const forwardedProto = req.get('x-forwarded-proto') || req.protocol || 'https';
+  const forwardedHost = req.get('x-forwarded-host') || req.get('host');
+  const computedUrl = `${forwardedProto}://${forwardedHost}${req.originalUrl}`;
+  const candidateUrls = config.publicWebhookUrl
+    ? [config.publicWebhookUrl, computedUrl]
+    : [computedUrl];
+
+  const sigBuf = Buffer.from(signature, 'utf8');
+  const isValid = candidateUrls.some((url) => {
+    const expected = computeTwilioSignature(config.twilioAuthToken, url, req.body);
+    const expBuf = Buffer.from(expected, 'utf8');
+    return sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+  });
+
+  if (!isValid) {
+    logEvent('warn', 'twilio_signature_invalid', {
+      requestId: req.requestId,
+      from: maskPhone(req.body?.From),
+      candidateUrls,
+    });
+    return res.status(403).send('Invalid signature');
+  }
+
+  return next();
 }
+
+app.use((req, _res, next) => {
+  req.requestId = crypto.randomUUID();
+  next();
+});
 
 app.get('/healthz', (_req, res) => {
-  res.status(200).json({ status: 'ok' });
+  res.status(200).json({
+    status: 'ok',
+    model: config.geminiModel,
+    ticketsCount: repository.getStats().total,
+  });
 });
 
-app.get('/tickets', (_req, res) => {
-  res.status(200).json({ tickets });
+app.get('/', (_req, res) => {
+  res.status(200).type('html').send(renderDashboardHtml({ model: config.geminiModel }));
 });
 
-app.post('/whatsapp', async (req, res) => {
-  const requestId = crypto.randomUUID();
-  const rawBody = typeof req.body?.Body === 'string' ? req.body.Body.trim() : '';
-  const sender = typeof req.body?.From === 'string' ? req.body.From : '';
+app.get('/tickets', (req, res) => {
+  const { urgency, appraiser, loaner, q, includeStats } = req.query;
+  const tickets = repository.list({
+    urgency: typeof urgency === 'string' ? urgency : 'all',
+    onlyAppraiser: appraiser === '1' || appraiser === 'true',
+    onlyLoaner: loaner === '1' || loaner === 'true',
+    query: typeof q === 'string' ? q : '',
+  });
 
-  if (!verifyTwilioSignature(req)) {
-    logEvent('warn', 'twilio_signature_invalid', { requestId, from: maskPhone(sender) });
-    return res.status(403).type('text/plain').send('Forbidden');
+  const payload = { tickets };
+  if (includeStats === '1' || includeStats === 'true') {
+    payload.stats = repository.getStats();
   }
 
-  const twiml = new twilio.twiml.MessagingResponse();
+  res.status(200).json(payload);
+});
 
-  if (!rawBody) {
-    twiml.message('נשמח לקבל הודעת טקסט קצרה עם פרטי הרכב והתקלה כדי לפתוח פנייה.');
-    return res.status(200).type('text/xml').send(twiml.toString());
+app.post('/whatsapp', verifyTwilioSignature, async (req, res) => {
+  const fromRaw = String(req.body?.From || '');
+  const body = String(req.body?.Body || '').trim();
+  const maskedFrom = maskPhone(fromRaw);
+
+  if (!body) {
+    res.type('text/xml').status(200).send('<Response><Message>לא התקבל טקסט להודעה.</Message></Response>');
+    return;
   }
-
-  const boundedMessage = rawBody.slice(0, MAX_MESSAGE_CHARS);
 
   try {
-    const triage = await analyzeWithGemini(boundedMessage);
-    ticketCounter += 1;
-    const ticketId = TICKET_ID_OFFSET + ticketCounter;
-
-    const ticket = {
-      id: ticketId,
-      from: maskPhone(sender),
-      createdAt: new Date().toISOString(),
-      issueType: triage.issue_type,
-      carModel: triage.car_model,
-      needsAppraiser: Boolean(triage.needs_appraiser),
-      needsLoanerCar: Boolean(triage.needs_loaner_car),
-      urgency: triage.urgency,
-      summary: triage.summary
-    };
-
-    tickets.unshift(ticket);
-    if (tickets.length > MAX_STORED_TICKETS) {
-      tickets.length = MAX_STORED_TICKETS;
-    }
+    const triage = await triageService.triageMessage(body);
+    const ticket = repository.create({
+      from: maskedFrom,
+      ...triage,
+    });
 
     logEvent('info', 'ticket_created', {
-      requestId,
-      ticketId,
+      requestId: req.requestId,
+      ticketId: ticket.id,
+      from: maskedFrom,
+      urgency: ticket.urgency,
       issueType: ticket.issueType,
-      urgency: ticket.urgency
     });
 
-    twiml.message(`פנייה #${ticketId}\n${triage.suggested_reply}`);
+    const reply = `מוסך המבריק · פנייה #${ticket.id} נפתחה וקיבלה סיווג (${ticket.urgency}). נחזור אליך בהקדם.`;
+    res.type('text/xml').status(200).send(`<Response><Message>${escapeXml(reply)}</Message></Response>`);
   } catch (err) {
     logEvent('error', 'triage_failed', {
-      requestId,
-      from: maskPhone(sender),
-      error: err instanceof Error ? err.message : 'Unknown error'
+      requestId: req.requestId,
+      from: maskedFrom,
+      error: err instanceof Error ? err.message : String(err),
     });
-    twiml.message('קיבלנו את פנייתך למוסך המבריק. נציג יחזור אליך בהקדם.');
+
+    res
+      .type('text/xml')
+      .status(200)
+      .send('<Response><Message>קיבלנו את ההודעה, נציג מוסך המבריק יחזור אליך בקרוב.</Message></Response>');
   }
-
-  return res.status(200).type('text/xml').send(twiml.toString());
 });
 
-app.use((err, _req, res, _next) => {
-  logEvent('error', 'unhandled_express_error', {
-    error: err instanceof Error ? err.message : 'Unknown error'
+function escapeXml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+const server = app.listen(config.port, () => {
+  logEvent('info', 'server_started', {
+    port: config.port,
+    model: config.geminiModel,
   });
-  res.status(500).json({ error: 'Internal server error' });
-});
-
-const server = app.listen(PORT, () => {
-  logEvent('info', 'server_started', { port: PORT, model: GEMINI_MODEL });
 });
 
 function shutdown(signal) {
-  logEvent('info', 'shutdown_initiated', { signal });
+  logEvent('info', 'shutdown_started', { signal });
   server.close(() => {
+    logEvent('info', 'shutdown_complete', { signal });
     process.exit(0);
   });
-  setTimeout(() => process.exit(1), 10000).unref();
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
