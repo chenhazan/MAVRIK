@@ -7,7 +7,7 @@ import { renderDashboardHtml } from './src/dashboardView.js';
 
 const DEMO_SEED_TICKETS = [
   {
-    from: '***9444',
+    from: '+972507949444',
     createdAt: '2026-12-28T16:16:12.392Z',
     issueType: 'collision_bodywork',
     carModel: 'Tesla Model 3',
@@ -42,6 +42,10 @@ app.use((req, _res, next) => {
 // Twilio sends application/x-www-form-urlencoded; keep fields intact for signature check
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
+
+function normalizePhone(value = '') {
+  return String(value).replace(/^whatsapp:/i, '').trim();
+}
 
 function maskPhone(value = '') {
   const digits = String(value).replace(/\D/g, '');
@@ -158,6 +162,7 @@ app.get('/tickets', (req, res) => {
 app.post('/whatsapp', verifyTwilioSignature, async (req, res) => {
   const fromRaw = String(req.body?.From || '');
   const body = String(req.body?.Body || '').trim();
+  const customerPhone = normalizePhone(fromRaw) || 'לא צוין';
   const maskedFrom = maskPhone(fromRaw);
 
   if (!body) {
@@ -168,7 +173,7 @@ app.post('/whatsapp', verifyTwilioSignature, async (req, res) => {
   try {
     const triage = await triageService.triageMessage(body);
     const ticket = repository.create({
-      from: maskedFrom,
+      from: customerPhone,
       ...triage,
     });
 
