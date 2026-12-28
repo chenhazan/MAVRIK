@@ -5,17 +5,41 @@ import { InMemoryTicketRepository } from './src/ticketRepository.js';
 import { GeminiTriageService } from './src/triageService.js';
 import { renderDashboardHtml } from './src/dashboardView.js';
 
+const DEMO_SEED_TICKETS = [
+  {
+    from: '***9444',
+    createdAt: '2026-12-28T16:16:12.392Z',
+    issueType: 'collision_bodywork',
+    carModel: 'Tesla Model 3',
+    needsAppraiser: true,
+    needsLoanerCar: true,
+    urgency: 'high',
+    summary: 'נזק לכנף האחורית בטסלה מודל 3, דורש פחחות, שמאי ורכב חלופי בדחיפות.',
+  },
+];
+
 const config = loadConfig();
-const repository = new InMemoryTicketRepository();
+const repository = new InMemoryTicketRepository(
+  config.demoSeed ? DEMO_SEED_TICKETS : [],
+  1041 + (config.demoSeed ? DEMO_SEED_TICKETS.length : 0),
+);
 const triageService = new GeminiTriageService({
   apiKey: config.geminiApiKey,
   model: config.geminiModel,
+  fallbackModel: config.geminiFallbackModel,
   timeoutMs: config.requestTimeoutMs,
+  maxRetries: config.maxRetries,
+  baseDelayMs: config.retryBaseDelayMs,
 });
 
 const app = express();
 
-// Twilio sends application/x-www-form-urlencoded; keep raw body/fields intact for signature check
+app.use((req, _res, next) => {
+  req.requestId = crypto.randomUUID();
+  next();
+});
+
+// Twilio sends application/x-www-form-urlencoded; keep fields intact for signature check
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 
@@ -92,15 +116,20 @@ function verifyTwilioSignature(req, res, next) {
   return next();
 }
 
-app.use((req, _res, next) => {
-  req.requestId = crypto.randomUUID();
-  next();
-});
+function escapeXml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
 
 app.get('/healthz', (_req, res) => {
   res.status(200).json({
     status: 'ok',
     model: config.geminiModel,
+    fallbackModel: config.geminiFallbackModel || null,
     ticketsCount: repository.getStats().total,
   });
 });
@@ -167,19 +196,11 @@ app.post('/whatsapp', verifyTwilioSignature, async (req, res) => {
   }
 });
 
-function escapeXml(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
 const server = app.listen(config.port, () => {
   logEvent('info', 'server_started', {
     port: config.port,
     model: config.geminiModel,
+    fallbackModel: config.geminiFallbackModel || undefined,
   });
 });
 
