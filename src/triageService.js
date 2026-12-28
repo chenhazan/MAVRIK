@@ -4,20 +4,44 @@ const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+function isAbortError(err) {
+  return err instanceof Error && (err.name === 'AbortError' || /aborted/i.test(err.message));
+}
+
+function parseRetryableHttpStatus(err) {
+  if (!(err instanceof Error)) return null;
+  const match = err.message.match(/Gemini HTTP (\d{3}):/);
+  if (!match) return null;
+  const status = Number(match[1]);
+  return RETRYABLE_STATUS.has(status) ? status : null;
+}
+
 export class GeminiTriageService {
-  constructor({ apiKey, model, timeoutMs = 15000, fetchImpl = fetch }) {
+  constructor({
+    apiKey,
+    model,
+    fallbackModel = '',
+    timeoutMs = 15000,
+    maxRetries = 2,
+    baseDelayMs = 400,
+    fetchImpl = fetch,
+  }) {
     this.apiKey = apiKey;
     this.model = model;
+    this.fallbackModel = (fallbackModel || '').trim();
     this.timeoutMs = timeoutMs;
+    this.maxRetries = maxRetries;
+    this.baseDelayMs = baseDelayMs;
     this.fetchImpl = fetchImpl;
   }
 
-  async triageMessage(messageBody) {
+  async requestModel(modelName, messageBody) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
     try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent`;
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
       const res = await this.fetchImpl(endpoint, {
         method: 'POST',
         signal: controller.signal,
@@ -64,6 +88,40 @@ export class GeminiTriageService {
       };
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  async triageWithRetry(modelName, messageBody) {
+    let lastError;
+
+    for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
+      try {
+        return await this.requestModel(modelName, messageBody);
+      } catch (err) {
+        lastError = err;
+        const retryable = Boolean(parseRetryableHttpStatus(err)) || isAbortError(err);
+        if (!retryable || attempt === this.maxRetries) {
+          throw err;
+        }
+
+        const backoff = this.baseDelayMs * (attempt + 1);
+        const jitter = Math.floor(Math.random() * 250);
+        await sleep(backoff + jitter);
+      }
+    }
+
+    throw lastError;
+  }
+
+  async triageMessage(messageBody) {
+    try {
+      return await this.triageWithRetry(this.model, messageBody);
+    } catch (err) {
+      const retryable = Boolean(parseRetryableHttpStatus(err)) || isAbortError(err);
+      if (retryable && this.fallbackModel && this.fallbackModel !== this.model) {
+        return this.triageWithRetry(this.fallbackModel, messageBody);
+      }
+      throw err;
     }
   }
 }
